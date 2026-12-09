@@ -10,9 +10,10 @@ ENV_PATH = BASE_DIR / ".env"
 
 load_dotenv(ENV_PATH, override=True)
 
-GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MODEL = "gemini-3.1-flash-lite"
 AUTO_DETECT = "auto"
 MAX_TEXT_LENGTH = 5000
+MAX_OUTPUT_TOKENS = 2048
 REQUEST_TIMEOUT = 20
 
 LANGUAGES = {

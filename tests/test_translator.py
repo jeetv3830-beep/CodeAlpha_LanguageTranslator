@@ -8,7 +8,13 @@ import pytest
 
 import config
 import translator
-from config import AUTO_DETECT, GEMINI_MODEL, MAX_TEXT_LENGTH, REQUEST_TIMEOUT
+from config import (
+    AUTO_DETECT,
+    GEMINI_MODEL,
+    MAX_OUTPUT_TOKENS,
+    MAX_TEXT_LENGTH,
+    REQUEST_TIMEOUT,
+)
 
 
 class FakeResponse:
@@ -35,9 +41,17 @@ def without_key(monkeypatch):
     monkeypatch.setattr(translator, "get_api_key", lambda: None)
 
 
-def mock_genai_client(monkeypatch, response=None, error=None, side_effects=None):
+def mock_genai_client(
+    monkeypatch,
+    response=None,
+    error=None,
+    side_effects=None,
+    stream_chunks=None,
+    stream_side_effects=None,
+):
     calls = []
     attempt_index = 0
+    stream_attempt_index = 0
 
     class FakeModels:
         def generate_content(self, *, model, contents, config):
@@ -61,6 +75,27 @@ def mock_genai_client(monkeypatch, response=None, error=None, side_effects=None)
                 raise error
             return response
 
+        def generate_content_stream(self, *, model, contents, config):
+            nonlocal stream_attempt_index
+            calls.append(
+                {
+                    "api_key": current_client_meta["api_key"],
+                    "http_options": current_client_meta["http_options"],
+                    "model": model,
+                    "contents": contents,
+                    "config": config,
+                }
+            )
+            if stream_side_effects is not None:
+                outcome = stream_side_effects[stream_attempt_index]
+                stream_attempt_index += 1
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return iter(outcome)
+            if error:
+                raise error
+            return iter(stream_chunks or [])
+
     current_client_meta = {}
 
     class FakeClient:
@@ -77,7 +112,7 @@ def mock_genai_client(monkeypatch, response=None, error=None, side_effects=None)
 def test_successful_translation_parses_text(with_key, monkeypatch):
     mock_genai_client(
         monkeypatch,
-        FakeResponse(text=success_json("Hola mundo")),
+        FakeResponse(text="Hola mundo"),
     )
 
     result = translator.translate("Hello world", "en", "es", api_key="test-api-key")
@@ -90,7 +125,7 @@ def test_preserves_multiline_formatting(with_key, monkeypatch):
     formatted = "Line 1\n\n- Item A\n- Item B"
     mock_genai_client(
         monkeypatch,
-        FakeResponse(text=success_json(formatted)),
+        FakeResponse(text=formatted),
     )
 
     result = translator.translate("Line 1\n\n- Item A\n- Item B", "en", "es")
@@ -132,7 +167,7 @@ def test_detected_language_code_is_normalized(with_key, monkeypatch, raw_code, e
 def test_request_uses_expected_model_and_config(with_key, monkeypatch):
     calls = mock_genai_client(
         monkeypatch,
-        FakeResponse(text=success_json("Bonjour")),
+        FakeResponse(text="Bonjour"),
     )
 
     translator.translate("Hello", "en", "fr")
@@ -145,21 +180,49 @@ def test_request_uses_expected_model_and_config(with_key, monkeypatch):
     assert "French (fr)" in call["contents"]
     assert "Hello" in call["contents"]
     assert call["config"].temperature == 0.0
-    assert call["config"].response_mime_type == "application/json"
-    assert call["config"].response_schema is translator.TranslationResponse
-    assert "Never add explanations" in call["config"].system_instruction
+    assert call["config"].max_output_tokens == MAX_OUTPUT_TOKENS
+    assert call["config"].thinking_config.thinking_budget == 0
+    assert "Return only the translated text" in call["config"].system_instruction
 
 
 def test_explicit_api_key_overrides_environment(monkeypatch):
     monkeypatch.setattr(translator, "get_api_key", lambda: "env-key")
     calls = mock_genai_client(
         monkeypatch,
-        FakeResponse(text=success_json()),
+        FakeResponse(text="Hola"),
     )
 
     translator.translate("Hi", "en", "es", api_key="explicit-key")
 
     assert calls[0]["api_key"] == "explicit-key"
+
+
+def test_translate_stream_yields_chunks_in_single_call(with_key, monkeypatch):
+    calls = mock_genai_client(
+        monkeypatch,
+        stream_chunks=[FakeResponse(text="Hola "), FakeResponse(text="mundo")],
+    )
+
+    chunks = list(translator.translate_stream("Hello world", "en", "es"))
+
+    assert chunks == ["Hola ", "mundo"]
+    assert len(calls) == 1
+
+
+def test_translate_stream_retries_transient_503_before_first_chunk(with_key, monkeypatch):
+    transient_err = genai_errors.APIError(
+        503,
+        {"error": {"message": "Service overloaded", "status": "UNAVAILABLE"}},
+    )
+    calls = mock_genai_client(
+        monkeypatch,
+        stream_side_effects=[transient_err, [FakeResponse(text="Hola")]],
+    )
+
+    chunks = list(translator.translate_stream("Hello", "en", "es"))
+
+    assert chunks == ["Hola"]
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("text", ["", "   ", "\n\t "])
@@ -246,7 +309,7 @@ def test_temporary_server_error_retries_and_succeeds(with_key, monkeypatch):
     )
     calls = mock_genai_client(
         monkeypatch,
-        side_effects=[transient_err, FakeResponse(text=success_json("Hola"))],
+        side_effects=[transient_err, FakeResponse(text="Hola")],
     )
 
     result = translator.translate("Hello", "en", "es")
@@ -336,6 +399,14 @@ def test_other_network_failure_is_handled(with_key, monkeypatch):
     ],
 )
 def test_unexpected_response_shapes_are_handled(with_key, monkeypatch, raw_text):
+    mock_genai_client(monkeypatch, FakeResponse(text=raw_text))
+
+    with pytest.raises(translator.APIError, match="unexpected response"):
+        translator.translate("Hello", AUTO_DETECT, "es")
+
+
+@pytest.mark.parametrize("raw_text", [None, "", "   "])
+def test_empty_plain_text_response_is_handled(with_key, monkeypatch, raw_text):
     mock_genai_client(monkeypatch, FakeResponse(text=raw_text))
 
     with pytest.raises(translator.APIError, match="unexpected response"):

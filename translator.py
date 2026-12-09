@@ -14,6 +14,7 @@ from config import (
     AUTO_DETECT,
     GEMINI_MODEL,
     LANGUAGES,
+    MAX_OUTPUT_TOKENS,
     MAX_TEXT_LENGTH,
     REQUEST_TIMEOUT,
     get_api_key,
@@ -37,14 +38,14 @@ class APIError(TranslationError):
 
 
 class TranslationResponse(BaseModel):
-    """Structured JSON output expected from Gemini."""
+    """Structured JSON output expected from Gemini when auto-detecting language."""
 
     translated_text: str
     detected_source_code: Optional[str] = None
 
 
-MAX_RETRIES = 2
-RETRY_DELAY_SECONDS = 0.5
+MAX_RETRIES = 1
+RETRY_DELAY_SECONDS = 0.25
 _RETRYABLE_STATUS_CODES = {500, 502, 503, 504}
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_-]{10,}")
 
@@ -58,14 +59,33 @@ _STATUS_MESSAGES = {
 }
 
 _SYSTEM_INSTRUCTION = (
-    "You are a precise translation engine. Translate the user's text into the "
-    "requested target language while preserving the original meaning, tone, line "
-    "breaks, and formatting. Never add explanations, notes, or conversational "
-    "text. Return only the JSON object matching the required schema."
+    "Translate accurately and naturally. Preserve meaning and formatting. "
+    "Return only the translated text."
+)
+
+_AUTO_DETECT_INSTRUCTION = (
+    "Translate accurately and naturally. Preserve meaning and formatting. "
+    "Return only the JSON object matching the schema."
 )
 
 _CODE_BY_LOWER = {code.lower(): code for code in LANGUAGES}
 _CODE_BY_NAME_LOWER = {name.lower(): code for code, name in LANGUAGES.items()}
+_CLIENT_CACHE = {}
+
+
+def _get_client(api_key):
+    """Reuse the genai.Client for the same client class and API key."""
+    client_cls = genai.Client
+    cache_key = (id(client_cls), api_key)
+    client = _CLIENT_CACHE.get(cache_key)
+    if client is None:
+        client = client_cls(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT * 1000),
+        )
+        _CLIENT_CACHE.clear()
+        _CLIENT_CACHE[cache_key] = client
+    return client
 
 
 def validate_request(text, source, target):
@@ -143,24 +163,40 @@ def _normalize_language_code(code):
 
 
 def _build_prompt(text, source, target):
-    """Build the translation prompt for the selected source and target languages."""
+    """Build a concise translation prompt for the selected source and target languages."""
     target_name = LANGUAGES[target]
     if source == AUTO_DETECT:
         return (
-            f"Detect the source language and translate the following text into "
-            f"{target_name} ({target}). Set detected_source_code to the ISO/BCP-47 "
-            f"language code of the input text.\n\nText:\n{text}"
+            f"Detect the source language and translate to {target_name} ({target}):\n"
+            f"{text}"
         )
 
     source_name = LANGUAGES[source]
-    return (
-        f"Translate the following text from {source_name} ({source}) into "
-        f"{target_name} ({target}).\n\nText:\n{text}"
+    return f"Translate from {source_name} ({source}) to {target_name} ({target}):\n{text}"
+
+
+def _build_config(source):
+    """Build low-latency GenerateContentConfig for translation."""
+    thinking = types.ThinkingConfig(thinking_budget=0)
+    if source == AUTO_DETECT:
+        return types.GenerateContentConfig(
+            system_instruction=_AUTO_DETECT_INSTRUCTION,
+            temperature=0.0,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+            thinking_config=thinking,
+            response_mime_type="application/json",
+            response_schema=TranslationResponse,
+        )
+    return types.GenerateContentConfig(
+        system_instruction=_SYSTEM_INSTRUCTION,
+        temperature=0.0,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=thinking,
     )
 
 
-def _parse_response(response):
-    """Extract and validate translated_text and detected_source_code from Gemini."""
+def _parse_json_response(response):
+    """Extract and validate translated_text and detected_source_code from JSON output."""
     raw_text = getattr(response, "text", None)
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise APIError("Gemini returned an unexpected response. Please try again.")
@@ -180,33 +216,48 @@ def _parse_response(response):
     return translated_text, payload.get("detected_source_code")
 
 
-def translate(text, source=AUTO_DETECT, target="en", api_key=None):
-    """Translate text and return ``{"text": ..., "detected_source": ...}``.
+def _parse_text_response(response):
+    """Extract and validate plain translated text from Gemini."""
+    raw_text = getattr(response, "text", None)
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise APIError("Gemini returned an unexpected response. Please try again.")
+    return raw_text.strip()
 
-    All raised TranslationError messages are safe to display: they never contain
-    the API key, request parameters, or raw response bodies.
-    """
-    validate_request(text, source, target)
 
+def _resolve_key(api_key):
     key = get_api_key() if api_key is None else api_key
     if not isinstance(key, str) or not key.strip():
         raise MissingAPIKeyError(
             "No API key found. Add GEMINI_API_KEY to your .env file."
         )
+    return key.strip()
 
-    cleaned_key = key.strip()
+
+def _handle_network_error(exc, cleaned_key):
+    if isinstance(exc, errors.APIError):
+        raise APIError(_format_api_error(exc, api_key=cleaned_key)) from None
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        raise APIError("The translation request timed out. Please try again.") from None
+    if isinstance(exc, (httpx.ConnectError, ConnectionError)):
+        raise APIError(
+            "Could not reach Google's Gemini service. Check your internet connection."
+        ) from None
+    if isinstance(exc, httpx.HTTPError):
+        raise APIError("A network error occurred. Please try again.") from None
+    raise exc
+
+
+def translate(text, source=AUTO_DETECT, target="en", api_key=None):
+    """Translate text in a single API call and return ``{"text": ..., "detected_source": ...}``.
+
+    All raised TranslationError messages are safe to display: they never contain
+    the API key, request parameters, or raw response bodies.
+    """
+    validate_request(text, source, target)
+    cleaned_key = _resolve_key(api_key)
     prompt = _build_prompt(text, source, target)
-    config = types.GenerateContentConfig(
-        system_instruction=_SYSTEM_INSTRUCTION,
-        temperature=0.0,
-        response_mime_type="application/json",
-        response_schema=TranslationResponse,
-    )
-
-    client = genai.Client(
-        api_key=cleaned_key,
-        http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT * 1000),
-    )
+    config = _build_config(source)
+    client = _get_client(cleaned_key)
 
     response = None
     for attempt in range(MAX_RETRIES + 1):
@@ -220,22 +271,57 @@ def translate(text, source=AUTO_DETECT, target="en", api_key=None):
         except errors.APIError as error:
             status_code = getattr(error, "code", None)
             if status_code in _RETRYABLE_STATUS_CODES and attempt < MAX_RETRIES:
-                time.sleep(RETRY_DELAY_SECONDS * (2 ** attempt))
+                time.sleep(RETRY_DELAY_SECONDS)
                 continue
-            raise APIError(_format_api_error(error, api_key=cleaned_key)) from None
-        except (httpx.TimeoutException, TimeoutError):
-            raise APIError("The translation request timed out. Please try again.") from None
-        except (httpx.ConnectError, ConnectionError):
-            raise APIError(
-                "Could not reach Google's Gemini service. Check your internet connection."
-            ) from None
-        except httpx.HTTPError:
-            raise APIError("A network error occurred. Please try again.") from None
+            _handle_network_error(error, cleaned_key)
+        except (httpx.TimeoutException, TimeoutError, httpx.ConnectError, ConnectionError, httpx.HTTPError) as error:
+            _handle_network_error(error, cleaned_key)
 
-    translated_text, detected = _parse_response(response)
-    detected_source = _normalize_language_code(detected) if source == AUTO_DETECT else None
+    if source == AUTO_DETECT:
+        translated_text, detected = _parse_json_response(response)
+        return {
+            "text": translated_text,
+            "detected_source": _normalize_language_code(detected),
+        }
 
     return {
-        "text": translated_text,
-        "detected_source": detected_source,
+        "text": _parse_text_response(response),
+        "detected_source": None,
     }
+
+
+def translate_stream(text, source, target, api_key=None):
+    """Stream translated text chunks from Gemini in a single API call."""
+    validate_request(text, source, target)
+    if source == AUTO_DETECT:
+        yield translate(text, source, target, api_key=api_key)["text"]
+        return
+
+    cleaned_key = _resolve_key(api_key)
+    prompt = _build_prompt(text, source, target)
+    config = _build_config(source)
+    client = _get_client(cleaned_key)
+
+    for attempt in range(MAX_RETRIES + 1):
+        yielded = False
+        try:
+            for chunk in client.models.generate_content_stream(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=config,
+            ):
+                piece = getattr(chunk, "text", None)
+                if isinstance(piece, str) and piece:
+                    yielded = True
+                    yield piece
+            if not yielded:
+                raise APIError("Gemini returned an unexpected response. Please try again.")
+            return
+        except errors.APIError as error:
+            status_code = getattr(error, "code", None)
+            if not yielded and status_code in _RETRYABLE_STATUS_CODES and attempt < MAX_RETRIES:
+                time.sleep(RETRY_DELAY_SECONDS)
+                continue
+            _handle_network_error(error, cleaned_key)
+        except (httpx.TimeoutException, TimeoutError, httpx.ConnectError, ConnectionError, httpx.HTTPError) as error:
+            _handle_network_error(error, cleaned_key)

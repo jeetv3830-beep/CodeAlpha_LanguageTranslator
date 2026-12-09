@@ -3,7 +3,7 @@
 import streamlit as st
 
 from config import LANGUAGES, MAX_TEXT_LENGTH, get_api_key
-from translator import TranslationError, translate
+from translator import TranslationError, translate_stream
 
 st.set_page_config(page_title="Language Translator", page_icon="🌐", layout="centered")
 
@@ -53,27 +53,58 @@ st.text_area(
     placeholder="Type or paste text here...",
 )
 
-if st.button("Translate", type="primary", use_container_width=True, disabled=not api_key):
-    with st.spinner("Translating..."):
-        try:
-            result = translate(
+translate_clicked = st.button(
+    "Translate",
+    type="primary",
+    use_container_width=True,
+    disabled=not api_key,
+)
+
+output_placeholder = st.empty()
+
+if translate_clicked:
+    chunks = []
+    try:
+        with st.spinner("Translating..."):
+            for chunk in translate_stream(
                 st.session_state["input_text"],
                 st.session_state["source_language"],
                 st.session_state["target_language"],
                 api_key,
-            )
-        except TranslationError as error:
-            st.error(str(error))
-        except Exception:
-            st.error("Something went wrong while translating. Please try again.")
-        else:
-            st.session_state["translated_result"] = result["text"]
-            st.rerun()
-
-st.text_area(
-    "Translated text",
-    height=180,
-    key="output_text",
-    disabled=True,
-    placeholder="Translation will appear here...",
-)
+            ):
+                chunks.append(chunk)
+                output_placeholder.text_area(
+                    "Translated text",
+                    value="".join(chunks),
+                    height=180,
+                    disabled=True,
+                )
+    except TranslationError as error:
+        st.error(str(error))
+        output_placeholder.text_area(
+            "Translated text",
+            height=180,
+            key="output_text",
+            disabled=True,
+            placeholder="Translation will appear here...",
+        )
+    except Exception:
+        st.error("Something went wrong while translating. Please try again.")
+        output_placeholder.text_area(
+            "Translated text",
+            height=180,
+            key="output_text",
+            disabled=True,
+            placeholder="Translation will appear here...",
+        )
+    else:
+        st.session_state["translated_result"] = "".join(chunks).strip()
+        st.rerun()
+else:
+    output_placeholder.text_area(
+        "Translated text",
+        height=180,
+        key="output_text",
+        disabled=True,
+        placeholder="Translation will appear here...",
+    )

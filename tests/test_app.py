@@ -1,6 +1,5 @@
 """UI tests for the simplified app.py using Streamlit's AppTest (all API calls mocked)."""
 
-import json
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
@@ -14,15 +13,15 @@ class FakeResponse:
         self.text = text
 
 
-def _mock_gemini_sequence(monkeypatch, responses):
+def _mock_gemini_stream_sequence(monkeypatch, chunk_sequences):
     index = 0
 
     class FakeModels:
-        def generate_content(self, *, model, contents, config):
+        def generate_content_stream(self, *, model, contents, config):
             nonlocal index
-            item = responses[index]
+            chunks = chunk_sequences[index]
             index += 1
-            return FakeResponse(json.dumps(item))
+            return iter(FakeResponse(chunk) for chunk in chunks)
 
     class FakeClient:
         def __init__(self, *, api_key=None, http_options=None):
@@ -34,11 +33,11 @@ def _mock_gemini_sequence(monkeypatch, responses):
 
 
 def test_simplified_ui_translation_flow_and_consecutive_runs(monkeypatch):
-    _mock_gemini_sequence(
+    _mock_gemini_stream_sequence(
         monkeypatch,
         [
-            {"translated_text": "Hola", "detected_source_code": None},
-            {"translated_text": "Bonjour", "detected_source_code": None},
+            ["Ho", "la"],
+            ["Bon", "jour"],
         ],
     )
 
@@ -63,7 +62,7 @@ def test_simplified_ui_translation_flow_and_consecutive_runs(monkeypatch):
 
 
 def test_simplified_ui_shows_validation_error_for_empty_input(monkeypatch):
-    _mock_gemini_sequence(monkeypatch, [])
+    _mock_gemini_stream_sequence(monkeypatch, [])
 
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(app_path)
