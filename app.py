@@ -18,8 +18,6 @@ for key, default in (
 ):
     st.session_state.setdefault(key, default)
 
-# Synchronize the output widget key before st.text_area(..., key="output_text")
-# is instantiated, preventing StreamlitWidgetAlreadyInstantiatedError.
 st.session_state["output_text"] = st.session_state["translated_result"]
 
 api_key = get_api_key()

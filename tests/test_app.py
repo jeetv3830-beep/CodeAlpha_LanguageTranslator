@@ -47,17 +47,14 @@ def test_simplified_ui_translation_flow_and_consecutive_runs(monkeypatch):
     at.run()
     assert not at.exception
 
-    # Only the Translate button should be present
     assert len(at.button) == 1
     assert at.button[0].label == "Translate"
 
-    # First translation: English -> Spanish
     at.text_area(key="input_text").set_value("Hello").run()
     at.button[0].click().run()
     assert not at.exception
     assert at.text_area(key="output_text").value == "Hola"
 
-    # Second consecutive translation: English -> French
     at.selectbox(key="target_language").set_value("fr").run()
     at.text_area(key="input_text").set_value("Hello").run()
     at.button[0].click().run()

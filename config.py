@@ -8,7 +8,6 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 
-# Explicit path so the app works regardless of the directory it is launched from.
 load_dotenv(ENV_PATH, override=True)
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
